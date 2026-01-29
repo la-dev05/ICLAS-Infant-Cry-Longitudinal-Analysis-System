@@ -1,0 +1,40 @@
+{
+    "project_name": "ICLAS",
+    "model": {
+        "backbone": "facebook/wav2vec2-base",
+        "embedding_dim": 768,
+        "freeze_feature_extractor": true,
+        "freeze_encoder_layers": 8
+    },
+    "audio": {
+        "sample_rate": 16000,
+        "max_duration_sec": 10.0,
+        "min_duration_sec": 0.5,
+        "normalize": true
+    },
+    "training": {
+        "batch_size": 8,
+        "learning_rate": 1e-4,
+        "num_epochs": 50,
+        "warmup_steps": 500,
+        "weight_decay": 0.01,
+        "gradient_accumulation_steps": 4
+    },
+    "baseline": {
+        "calibration_days": 7,
+        "min_samples_for_baseline": 50,
+        "update_gate_threshold": 0.3
+    },
+    "anomaly_detection": {
+        "deviation_threshold": 2.5,
+        "persistence_window_hours": 24,
+        "min_anomalies_for_alert": 3
+    },
+    "paths": {
+        "data_dir": "./data",
+        "raw_audio_dir": "./data/raw",
+        "processed_dir": "./data/processed",
+        "models_dir": "./models",
+        "logs_dir": "./logs"
+    }
+}

@@ -1,0 +1,36 @@
+# ICLAS - Infant Cry Longitudinal Analysis System
+# Requirements for wav2vec 2.0 training
+
+# Core ML frameworks
+torch>=2.0.0
+torchaudio>=2.0.0
+transformers>=4.35.0
+
+# Audio processing
+librosa>=0.10.0
+soundfile>=0.12.0
+audiomentations>=0.33.0
+
+# Data handling
+numpy>=1.24.0
+pandas>=2.0.0
+scikit-learn>=1.3.0
+scipy>=1.11.0
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.12.0
+plotly>=5.15.0
+
+# Jupyter
+jupyter>=1.0.0
+ipywidgets>=8.0.0
+tqdm>=4.65.0
+
+# Model training utilities
+datasets>=2.14.0
+accelerate>=0.24.0
+wandb>=0.15.0
+
+# Anomaly detection
+pyod>=1.1.0
