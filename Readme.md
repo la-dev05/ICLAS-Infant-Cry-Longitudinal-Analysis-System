@@ -1,7 +1,5 @@
 # **Infant Cry Longitudinal Analysis System (ICLAS)**
 
-*Project Idea by Lakshya Gupta*
-
 ## **Problem Statement**
 
 Early detection of infant health issues remains challenging outside clinical environments. While caregivers rely primarily on visible symptoms and subjective interpretation of crying, subtle physiological or neurological changes may manifest first as **small but persistent deviations in an infant’s crying patterns**. Existing baby monitoring systems and mobile applications focus mainly on *instantaneous cry classification* (e.g., hunger, discomfort), offering limited insight into **long-term behavioral changes** that could indicate emerging medical concerns. There is currently a lack of scalable, passive, and personalized systems that continuously monitor infant crying over time to identify atypical patterns that may warrant early medical attention.
@@ -95,3 +93,7 @@ The system is explicitly designed to function as a **decision-support and early-
 - Persistent deviations trigger a **non-diagnostic early-risk alert**.
 
 ---
+
+## **Copyright**
+
+© 2026 Lakshya Gupta. All rights reserved.
