@@ -58,7 +58,8 @@ The system is explicitly designed to function as a **decision-support and early-
 
 ---
 
-## **System Architecture**
+## **System Architecture Overview**
+**Detailed ICLAS Architecture**: [ICLAS — System Architecture.md](ICLAS%20—%20System%20Architecture.md)
 
 ### **Stage 1: Universal Cry Representation (Offline Training)**
 
