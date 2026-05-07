@@ -1,4 +1,5 @@
 # **Infant Cry Longitudinal Analysis System (ICLAS)**
+Contributors: Lakshya Gupta, Aditya Tomar, Apurv Bhushan
 
 ## **Problem Statement**
 
