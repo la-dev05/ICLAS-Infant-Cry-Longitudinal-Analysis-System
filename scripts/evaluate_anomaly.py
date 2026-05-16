@@ -36,6 +36,7 @@ from configs.config import ModelConfig
 from models.ecapa_tdnn import ECAPATDNN
 from training.autoencoder_trainer import InfantModelManager
 from scripts.train_autoencoder import load_backbone, collect_infant_files, extract_infant_embeddings
+from data.osf_dataset import collect_osf_infant_files_flat
 
 
 # ---------------------------------------------------------------------------
@@ -175,13 +176,21 @@ def plot_summary(results: dict, output_dir: Path):
 
 def parse_args():
     p = argparse.ArgumentParser(description="Evaluate per-infant anomaly detection")
+    p.add_argument("--dataset", choices=["cryceleb", "osf"], default="cryceleb")
     p.add_argument("--backbone", required=True)
     p.add_argument("--autoencoder_dir", required=True,
                    help="Directory of per-infant autoencoder checkpoints")
-    p.add_argument("--data_dir", required=True,
-                   help="CryCeleb audio root")
+    # CryCeleb
+    p.add_argument("--data_dir", default=None, help="CryCeleb audio root")
     p.add_argument("--eval_split", default="test",
-                   help="Split to use for evaluation (default: test)")
+                   help="CryCeleb split to use for evaluation (default: test)")
+    # OSF
+    p.add_argument("--osf_dir", default=None,
+                   help="Flat OSF WAV directory (used when --dataset osf)")
+    p.add_argument("--osf_eval_sessions", nargs="+", type=int, default=[2, 3, 4],
+                   help="OSF sessions to evaluate against trained autoencoders "
+                        "(default: 2 3 4 — the monitoring sessions)")
+    # Common
     p.add_argument("--n_anomalies", type=int, default=50,
                    help="Synthetic anomaly embeddings injected per infant")
     p.add_argument("--output_dir", default="evaluation/anomaly")
@@ -203,10 +212,23 @@ def main():
     trained_infants = manager.list_infants()
     print(f"Found {len(trained_infants)} trained infant models")
 
-    # Intersect with infants that have eval data
-    infant_files = collect_infant_files(args.data_dir, [args.eval_split])
+    # Collect eval files
+    if args.dataset == "osf":
+        if not args.osf_dir:
+            print("ERROR: --osf_dir required when --dataset osf")
+            sys.exit(1)
+        infant_files = collect_osf_infant_files_flat(
+            args.osf_dir, sessions=args.osf_eval_sessions
+        )
+        print(f"OSF eval sessions {args.osf_eval_sessions}: {len(infant_files)} infants")
+    else:
+        if not args.data_dir:
+            print("ERROR: --data_dir required when --dataset cryceleb")
+            sys.exit(1)
+        infant_files = collect_infant_files(args.data_dir, [args.eval_split])
+
     eval_infants = [i for i in trained_infants if i in infant_files]
-    print(f"Infants with eval data in '{args.eval_split}': {len(eval_infants)}")
+    print(f"Infants with both a trained model and eval data: {len(eval_infants)}")
 
     if not eval_infants:
         print("No overlap between trained models and eval data. Check --eval_split.")

@@ -2,21 +2,30 @@
 """
 Train per-infant bottleneck autoencoders for anomaly detection.
 
-For each infant in the CryCeleb data directory, embeddings are extracted from
-their recordings using the frozen backbone, and a personal autoencoder is
-trained on those "normal" embeddings. A percentile-based anomaly threshold is
-computed from the training reconstruction errors and saved with the model.
+For each infant, embeddings are extracted from their baseline recordings using
+the frozen backbone, and a personal autoencoder is trained on those embeddings.
+A percentile-based anomaly threshold is computed and saved with each model.
 
-Usage:
+Usage (CryCeleb, default):
     python scripts/train_autoencoder.py \\
         --backbone checkpoints/frozen_backbone.pt \\
         --data_dir "CryCeleb dataset (26k)/audio" \\
         --splits train dev \\
         --output_dir checkpoints/autoencoders \\
-        [--min_samples 10] \\
-        [--epochs 50] \\
-        [--percentile 95] \\
-        [--device cuda]
+        [--min_samples 10] [--epochs 50] [--percentile 95] [--device cuda]
+
+Usage (OSF EnesBabyCries):
+    python scripts/train_autoencoder.py \\
+        --dataset osf \\
+        --backbone checkpoints/frozen_backbone.pt \\
+        --osf_dir "OSF Dataset/audio_EnesBabyCries1A_bouts" \\
+        --output_dir checkpoints/autoencoders \\
+        [--osf_baseline_sessions 1] \\
+        [--min_samples 5] [--epochs 50] [--percentile 95] [--device cuda]
+
+OSF note: --osf_baseline_sessions controls which recording sessions define each
+infant's normal baseline (default: session 1, the 15-days post-birth session).
+Sessions 2-4 are reserved for longitudinal monitoring evaluation.
 """
 
 import argparse
@@ -41,6 +50,7 @@ from training.autoencoder_trainer import (
     InfantModelManager,
 )
 from audio import load_audio, center_crop_or_pad, extract_fbank
+from data.osf_dataset import collect_osf_infant_files_flat
 
 
 # ---------------------------------------------------------------------------
@@ -126,15 +136,26 @@ def extract_infant_embeddings(
 
 def parse_args():
     p = argparse.ArgumentParser(description="Train per-infant autoencoders")
-    p.add_argument("--backbone", required=True, help="Path to frozen_backbone.pt")
-    p.add_argument("--data_dir", required=True,
+    p.add_argument("--dataset", choices=["cryceleb", "osf"], default="cryceleb",
+                   help="Dataset source (default: cryceleb)")
+    # CryCeleb
+    p.add_argument("--data_dir", default=None,
                    help="CryCeleb audio root (contains train/, dev/, test/)")
     p.add_argument("--splits", nargs="+", default=["train", "dev"],
-                   help="Which splits to include (default: train dev)")
+                   help="CryCeleb splits to pool for baseline (default: train dev)")
+    # OSF
+    p.add_argument("--osf_dir", default=None,
+                   help="Flat OSF WAV directory (e.g. audio_EnesBabyCries1A_bouts)")
+    p.add_argument("--osf_baseline_sessions", nargs="+", type=int, default=[1],
+                   help="OSF session numbers used as each infant's baseline "
+                        "(default: 1 = 15-days post-birth). Sessions 2-4 are "
+                        "reserved for longitudinal monitoring.")
+    # Common
+    p.add_argument("--backbone", required=True, help="Path to frozen_backbone.pt")
     p.add_argument("--output_dir", default="checkpoints/autoencoders",
                    help="Root directory for per-infant model checkpoints")
-    p.add_argument("--min_samples", type=int, default=10,
-                   help="Minimum recordings required to train an autoencoder")
+    p.add_argument("--min_samples", type=int, default=None,
+                   help="Minimum recordings required (default: 10 for CryCeleb, 5 for OSF)")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--batch_size", type=int, default=32)
@@ -153,6 +174,11 @@ def main():
     device = args.device if torch.cuda.is_available() else "cpu"
     print(f"Device: {device}")
 
+    # Default min_samples depends on dataset
+    min_samples = args.min_samples
+    if min_samples is None:
+        min_samples = 5 if args.dataset == "osf" else 10
+
     # Backbone
     print(f"\nLoading backbone from {args.backbone}...")
     backbone, feat_config = load_backbone(args.backbone, device)
@@ -164,7 +190,7 @@ def main():
         epochs=args.epochs,
         lr=args.lr,
         batch_size=args.batch_size,
-        min_samples=args.min_samples,
+        min_samples=min_samples,
         anomaly_percentile=args.percentile,
         checkpoint_dir=args.output_dir,
     )
@@ -172,9 +198,29 @@ def main():
     manager = InfantModelManager(args.output_dir)
 
     # Collect per-infant file lists
-    print(f"\nScanning {args.data_dir} (splits: {args.splits})...")
-    infant_files = collect_infant_files(args.data_dir, args.splits)
-    print(f"  Found {len(infant_files)} infants")
+    if args.dataset == "osf":
+        osf_dir = args.osf_dir
+        if not osf_dir:
+            print("ERROR: --osf_dir is required when --dataset osf")
+            sys.exit(1)
+        sessions = args.osf_baseline_sessions
+        print(
+            f"\nScanning OSF directory {osf_dir} "
+            f"(baseline sessions: {sessions})..."
+        )
+        infant_files = collect_osf_infant_files_flat(osf_dir, sessions=sessions)
+        print(
+            f"  Found {len(infant_files)} infants "
+            f"(using session(s) {sessions} as baseline — "
+            f"sessions 2-4 reserved for monitoring)"
+        )
+    else:
+        if not args.data_dir:
+            print("ERROR: --data_dir is required when --dataset cryceleb")
+            sys.exit(1)
+        print(f"\nScanning {args.data_dir} (splits: {args.splits})...")
+        infant_files = collect_infant_files(args.data_dir, args.splits)
+        print(f"  Found {len(infant_files)} infants")
 
     # Filter by min_samples
     eligible = {k: v for k, v in infant_files.items() if len(v) >= cfg.min_samples}
