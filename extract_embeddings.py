@@ -17,7 +17,7 @@ import torch
 import numpy as np
 
 from models.ecapa_tdnn import ECAPATDNN
-from utils.audio import load_audio, center_crop_or_pad, extract_fbank
+from audio import load_audio, center_crop_or_pad, extract_fbank
 from configs.config import ModelConfig
 
 
@@ -90,8 +90,8 @@ def main():
     sample_rate = feat_cfg["sample_rate"]
     clip_samples = sample_rate * 3  # 3 seconds
 
-    # Find WAV files
-    input_dir = Path(args.input_dir)
+    # Find WAV files (strip trailing separator in case the shell passed one)
+    input_dir = Path(args.input_dir.rstrip("/\\"))
     wav_files = sorted(input_dir.rglob("*.wav"))
     print(f"  Found {len(wav_files)} WAV files in {input_dir}")
 

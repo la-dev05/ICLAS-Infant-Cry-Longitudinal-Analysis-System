@@ -2,27 +2,38 @@
 """
 Phase 3: End-to-end continuous monitoring simulation.
 
-For each infant in the CryCeleb test split, this script simulates a
-real deployment: the initial recordings serve as a personal baseline
-(training the autoencoder on-the-fly), and subsequent recordings are
-monitored for anomalies. Synthetic anomalies are injected into the
-monitoring period to give measurable detection metrics.
+CryCeleb mode (default):
+    For each infant in the test split, an initial fraction of recordings
+    is used as the personal baseline; the rest are monitored.
+
+OSF mode (--dataset osf):
+    Uses the natural longitudinal session structure of the OSF dataset.
+    Session 1 (15-days post-birth) → personal baseline.
+    Sessions 2, 3, 4 (1.5, 2.5, 3.5 months) → monitoring window.
+    No artificial split needed — this matches the real deployment scenario.
 
 Full pipeline per recording:
     WAV → backbone → 192-d embedding → gate (is this a cry?) → autoencoder score
 
-Usage:
+Usage (CryCeleb):
     python scripts/evaluate_continuous.py \\
         --backbone checkpoints/frozen_backbone.pt \\
         --gate checkpoints/gate/gate.pt \\
         --data_dir "CryCeleb dataset (26k)/audio" \\
         --eval_split test \\
-        [--initial_fraction 0.6] \\
-        [--n_inject 10] \\
-        [--gate_threshold 0.5] \\
-        [--output_dir evaluation/continuous] \\
-        [--max_infants 30] \\
-        [--device cuda]
+        [--initial_fraction 0.6] [--n_inject 10] [--gate_threshold 0.5] \\
+        [--output_dir evaluation/continuous] [--max_infants 30] [--device cuda]
+
+Usage (OSF):
+    python scripts/evaluate_continuous.py \\
+        --dataset osf \\
+        --backbone checkpoints/frozen_backbone.pt \\
+        --gate checkpoints/gate/gate.pt \\
+        --osf_dir "OSF Dataset/audio_EnesBabyCries1A_bouts" \\
+        [--osf_baseline_sessions 1] \\
+        [--osf_monitor_sessions 2 3 4] \\
+        [--n_inject 10] [--gate_threshold 0.5] \\
+        [--output_dir evaluation/continuous_osf] [--device cuda]
 """
 
 import argparse
@@ -30,6 +41,7 @@ import sys
 import math
 import random
 from pathlib import Path
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -50,6 +62,7 @@ from models.anomaly_detector import InfantAutoencoder
 from training.autoencoder_trainer import train_autoencoder, compute_threshold
 from scripts.train_autoencoder import collect_infant_files, extract_infant_embeddings
 from scripts.evaluate_anomaly import make_anomalous_embeddings
+from data.osf_dataset import collect_osf_infant_files_by_session, SESSION_AGES
 
 
 # ---------------------------------------------------------------------------
@@ -317,19 +330,165 @@ def plot_aggregate_summary(results: list, output_dir: Path):
 # Main
 # ---------------------------------------------------------------------------
 
+def simulate_osf_infant(
+    infant_id: str,
+    session_files: Dict[int, List[str]],
+    backbone,
+    gate,
+    feat_config: dict,
+    gate_threshold: float,
+    ae_config,
+    baseline_sessions: List[int],
+    monitor_sessions: List[int],
+    n_inject: int,
+    device: str,
+) -> Optional[dict]:
+    """
+    Simulate longitudinal monitoring for one OSF infant using the natural
+    session structure: baseline sessions → train AE, monitor sessions → score.
+
+    Returns result dict (same schema as simulate_infant) or None if skipped.
+    """
+    # Gather baseline paths (e.g. session 1)
+    baseline_paths = []
+    for s in baseline_sessions:
+        baseline_paths.extend(session_files.get(s, []))
+    baseline_paths = sorted(baseline_paths)
+
+    # Gather monitoring paths (e.g. sessions 2, 3, 4)
+    monitor_paths = []
+    for s in sorted(monitor_sessions):
+        monitor_paths.extend(session_files.get(s, []))
+    monitor_paths = sorted(monitor_paths)
+
+    if len(baseline_paths) < ae_config.min_samples or len(monitor_paths) < 3:
+        return None
+
+    # Baseline: embed + gate
+    init_embs, init_scores, init_passed = embed_and_gate(
+        backbone, gate, baseline_paths, feat_config, gate_threshold, device
+    )
+    cry_embs = init_embs[init_passed]
+
+    if len(cry_embs) < ae_config.min_samples:
+        return None
+
+    # Train per-infant AE on baseline cry embeddings
+    model = InfantAutoencoder(ae_config)
+    train_autoencoder(model, cry_embs, ae_config, verbose=False)
+    threshold = compute_threshold(model, cry_embs, ae_config.anomaly_percentile, device)
+    model = model.to(device)
+    model.eval()
+
+    # Monitoring window: embed + gate
+    mon_embs, mon_scores, mon_passed = embed_and_gate(
+        backbone, gate, monitor_paths, feat_config, gate_threshold, device
+    )
+
+    # Inject synthetic anomalies into the monitoring window
+    n_inject_actual = min(n_inject, len(monitor_paths))
+    inject_embs = make_anomalous_embeddings(cry_embs, n_inject_actual)
+
+    mon_cry_embs = mon_embs[mon_passed]
+    all_eval_embs = torch.cat([mon_cry_embs, inject_embs], dim=0).to(device)
+    labels = np.array([0] * len(mon_cry_embs) + [1] * len(inject_embs))
+
+    with torch.no_grad():
+        errors = model.reconstruction_error(all_eval_embs).cpu().numpy()
+
+    if len(np.unique(labels)) < 2:
+        return None
+
+    from sklearn.metrics import roc_curve, auc, average_precision_score
+    fpr, tpr, _ = roc_curve(labels, errors)
+    roc_auc = auc(fpr, tpr)
+    ap = average_precision_score(labels, errors)
+
+    preds = (errors > threshold).astype(int)
+    tp = int(((preds == 1) & (labels == 1)).sum())
+    fp = int(((preds == 1) & (labels == 0)).sum())
+    fn = int(((preds == 0) & (labels == 1)).sum())
+    tn = int(((preds == 0) & (labels == 0)).sum())
+    precision = tp / (tp + fp + 1e-8)
+    recall    = tp / (tp + fn + 1e-8)
+    f1        = 2 * precision * recall / (precision + recall + 1e-8)
+
+    # Per-monitoring-session breakdown (for longitudinal timeline)
+    session_scores = {}
+    for s in sorted(monitor_sessions):
+        s_paths = session_files.get(s, [])
+        if not s_paths:
+            session_scores[s] = {
+                "age": SESSION_AGES.get(s, f"session {s}"),
+                "n_recordings": 0,
+                "n_passed_gate": 0,
+                "mean_score": float("nan"),
+                "scores": np.array([]),
+            }
+            continue
+        s_embs, s_scores_g, s_passed = embed_and_gate(
+            backbone, gate, sorted(s_paths), feat_config, gate_threshold, device
+        )
+        s_cry = s_embs[s_passed].to(device)
+        if len(s_cry) > 0:
+            with torch.no_grad():
+                s_errors = model.reconstruction_error(s_cry).cpu().numpy()
+        else:
+            s_errors = np.array([])
+        session_scores[s] = {
+            "age": SESSION_AGES.get(s, f"session {s}"),
+            "n_recordings": len(s_paths),
+            "n_passed_gate": int(s_passed.sum()),
+            "mean_score": float(s_errors.mean()) if len(s_errors) > 0 else float("nan"),
+            "scores": s_errors,
+        }
+
+    return {
+        "infant_id": infant_id,
+        "n_initial": len(baseline_paths),
+        "n_monitor": len(monitor_paths),
+        "n_passed_gate_initial": int(init_passed.sum()),
+        "n_passed_gate_monitor": int(mon_passed.sum()),
+        "n_injected": len(inject_embs),
+        "threshold": threshold,
+        "roc_auc": roc_auc,
+        "ap": ap,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "timeline_errors": errors[: len(mon_cry_embs)],
+        "timeline_labels": labels[: len(mon_cry_embs)],
+        "init_gate_scores": init_scores.numpy(),
+        "mon_gate_scores": mon_scores.numpy(),
+        "session_scores": session_scores,  # OSF-specific: per-session breakdown
+    }
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="End-to-end continuous monitoring evaluation")
-    p.add_argument("--backbone",  required=True, help="frozen_backbone.pt")
-    p.add_argument("--gate",      required=True, help="gate checkpoint .pt")
-    p.add_argument("--data_dir",  required=True, help="CryCeleb audio root")
+    p.add_argument("--dataset", choices=["cryceleb", "osf"], default="cryceleb",
+                   help="Dataset source (default: cryceleb)")
+    p.add_argument("--backbone", required=True, help="frozen_backbone.pt")
+    p.add_argument("--gate",     required=True, help="gate checkpoint .pt")
+    # CryCeleb
+    p.add_argument("--data_dir", default=None, help="CryCeleb audio root")
     p.add_argument("--eval_split", default="test")
     p.add_argument("--initial_fraction", type=float, default=0.6,
-                   help="Fraction of each infant's recordings used for baseline (default 0.6)")
+                   help="Fraction of CryCeleb recordings used as baseline (default 0.6)")
+    # OSF
+    p.add_argument("--osf_dir", default=None,
+                   help="Flat OSF WAV directory (used when --dataset osf)")
+    p.add_argument("--osf_baseline_sessions", nargs="+", type=int, default=[1],
+                   help="OSF sessions used as personal baseline (default: 1 = 15 days)")
+    p.add_argument("--osf_monitor_sessions", nargs="+", type=int, default=[2, 3, 4],
+                   help="OSF sessions used as monitoring window (default: 2 3 4)")
+    # Common
     p.add_argument("--n_inject",  type=int, default=10,
                    help="Synthetic anomalies injected per infant monitoring window")
     p.add_argument("--gate_threshold", type=float, default=0.5)
-    p.add_argument("--min_samples", type=int, default=8,
-                   help="Minimum initial-window cry embeddings to train autoencoder")
+    p.add_argument("--min_samples", type=int, default=None,
+                   help="Min initial-window cry embeddings to train AE "
+                        "(default: 8 CryCeleb, 5 OSF)")
     p.add_argument("--ae_epochs",   type=int, default=30)
     p.add_argument("--output_dir",  default="evaluation/continuous")
     p.add_argument("--max_infants", type=int, default=None)
@@ -344,6 +503,10 @@ def main():
     device = args.device if torch.cuda.is_available() else "cpu"
     print(f"Device: {device}")
 
+    min_samples = args.min_samples
+    if min_samples is None:
+        min_samples = 5 if args.dataset == "osf" else 8
+
     print(f"\nLoading backbone from {args.backbone}...")
     backbone, feat_config = load_backbone(args.backbone, device)
 
@@ -353,45 +516,121 @@ def main():
     ae_config = AutoencoderConfig(
         device=device,
         epochs=args.ae_epochs,
-        min_samples=args.min_samples,
+        min_samples=min_samples,
         anomaly_percentile=95.0,
     )
-
-    print(f"\nCollecting {args.eval_split} infant files from {args.data_dir}...")
-    infant_files = collect_infant_files(args.data_dir, [args.eval_split])
-    infant_ids = sorted(infant_files.keys())
-    print(f"  Found {len(infant_ids)} infants")
-
-    if args.max_infants:
-        infant_ids = infant_ids[: args.max_infants]
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     results = []
-    print(f"\nRunning pipeline for {len(infant_ids)} infants...\n")
-    print(f"{'Infant':>14} {'N_init':>7} {'N_mon':>6} {'Gate%':>6} {'AUC':>7} {'AP':>7} {'F1':>7}")
-    print("-" * 60)
 
-    for infant_id in infant_ids:
-        wav_paths = infant_files[infant_id]
-        r = simulate_infant(
-            infant_id, wav_paths,
-            backbone, gate, feat_config,
-            args.gate_threshold, ae_config,
-            args.n_inject, device,
-            initial_fraction=args.initial_fraction,
-        )
-        if r is None:
-            print(f"{infant_id:>14}  — skipped (too few recordings)")
-            continue
+    if args.dataset == "osf":
+        # -------------------------------------------------------------------
+        # OSF path: natural session-based longitudinal evaluation
+        # -------------------------------------------------------------------
+        if not args.osf_dir:
+            print("ERROR: --osf_dir required when --dataset osf")
+            sys.exit(1)
 
-        gate_pct = r["n_passed_gate_monitor"] / max(r["n_monitor"], 1) * 100
         print(
-            f"{infant_id:>14} {r['n_initial']:>7} {r['n_monitor']:>6} "
-            f"{gate_pct:>5.0f}% {r['roc_auc']:>7.3f} {r['ap']:>7.3f} {r['f1']:>7.3f}"
+            f"\nOSF mode — baseline: sessions {args.osf_baseline_sessions} "
+            f"({' '.join(SESSION_AGES.get(s, str(s)) for s in args.osf_baseline_sessions)})"
         )
-        results.append(r)
+        print(
+            f"           monitor:  sessions {args.osf_monitor_sessions} "
+            f"({' '.join(SESSION_AGES.get(s, str(s)) for s in args.osf_monitor_sessions)})"
+        )
+
+        osf_by_session = collect_osf_infant_files_by_session(args.osf_dir)
+        infant_ids = sorted(osf_by_session.keys())
+        print(f"\nFound {len(infant_ids)} infants in {args.osf_dir}")
+
+        if args.max_infants:
+            infant_ids = infant_ids[: args.max_infants]
+
+        print(f"\nRunning OSF longitudinal pipeline for {len(infant_ids)} infants...\n")
+        print(
+            f"{'Infant':>14} {'N_base':>7} {'N_mon':>6} "
+            f"{'Gate%':>6} {'AUC':>7} {'AP':>7} {'F1':>7}"
+        )
+        print("-" * 60)
+
+        for infant_id in infant_ids:
+            session_files = osf_by_session[infant_id]
+            r = simulate_osf_infant(
+                infant_id, session_files,
+                backbone, gate, feat_config,
+                args.gate_threshold, ae_config,
+                baseline_sessions=args.osf_baseline_sessions,
+                monitor_sessions=args.osf_monitor_sessions,
+                n_inject=args.n_inject,
+                device=device,
+            )
+            if r is None:
+                print(f"{infant_id:>14}  — skipped (too few recordings)")
+                continue
+
+            gate_pct = r["n_passed_gate_monitor"] / max(r["n_monitor"], 1) * 100
+            print(
+                f"{infant_id:>14} {r['n_initial']:>7} {r['n_monitor']:>6} "
+                f"{gate_pct:>5.0f}% {r['roc_auc']:>7.3f} {r['ap']:>7.3f} {r['f1']:>7.3f}"
+            )
+
+            # Print per-session score breakdown
+            for sess, info in sorted(r["session_scores"].items()):
+                if not np.isnan(info["mean_score"]):
+                    print(
+                        f"  Session {sess} ({info['age']:>10}): "
+                        f"{info['n_recordings']:>4} recordings, "
+                        f"{info['n_passed_gate']:>4} passed gate, "
+                        f"mean score={info['mean_score']:.4f}"
+                    )
+
+            results.append(r)
+
+    else:
+        # -------------------------------------------------------------------
+        # CryCeleb path: fraction-based split within each infant's recordings
+        # -------------------------------------------------------------------
+        if not args.data_dir:
+            print("ERROR: --data_dir required when --dataset cryceleb")
+            sys.exit(1)
+
+        print(f"\nCollecting {args.eval_split} infant files from {args.data_dir}...")
+        infant_files = collect_infant_files(args.data_dir, [args.eval_split])
+        infant_ids = sorted(infant_files.keys())
+        print(f"  Found {len(infant_ids)} infants")
+
+        if args.max_infants:
+            infant_ids = infant_ids[: args.max_infants]
+
+        print(f"\nRunning pipeline for {len(infant_ids)} infants...\n")
+        print(
+            f"{'Infant':>14} {'N_init':>7} {'N_mon':>6} "
+            f"{'Gate%':>6} {'AUC':>7} {'AP':>7} {'F1':>7}"
+        )
+        print("-" * 60)
+
+        for infant_id in infant_ids:
+            wav_paths = infant_files[infant_id]
+            r = simulate_infant(
+                infant_id, wav_paths,
+                backbone, gate, feat_config,
+                args.gate_threshold, ae_config,
+                args.n_inject, device,
+                initial_fraction=args.initial_fraction,
+            )
+            if r is None:
+                print(f"{infant_id:>14}  — skipped (too few recordings)")
+                continue
+
+            gate_pct = r["n_passed_gate_monitor"] / max(r["n_monitor"], 1) * 100
+            print(
+                f"{infant_id:>14} {r['n_initial']:>7} {r['n_monitor']:>6} "
+                f"{gate_pct:>5.0f}% {r['roc_auc']:>7.3f} {r['ap']:>7.3f} {r['f1']:>7.3f}"
+            )
+            results.append(r)
 
     if not results:
         print("No results — check data paths and min_samples setting.")

@@ -5,12 +5,12 @@ All hyperparameters and paths in one place.
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 
 @dataclass
 class DataConfig:
-    """Dataset and preprocessing configuration."""
+    """Dataset and preprocessing configuration (CryCeleb2023)."""
     # Root of the CryCeleb2023 dataset
     data_root: str = "CryCeleb2023(26k)/audio"
 
@@ -29,6 +29,47 @@ class DataConfig:
 
     # Number of workers for data loading
     num_workers: int = 4
+
+
+@dataclass
+class OSFDataConfig:
+    """Dataset configuration for OSF EnesBabyCries (Lockhart-Bouron et al.).
+
+    Filename format (1A bouts):
+        {InfantID}_{Sex}_{Session}_{ParentLabel}_{AgreedLabel}_{Date}_{Time}.wav
+    Filename format (1B cries):
+        {InfantID}_{Sex}_{Session}_{ParentLabel}_{AgreedLabel}_{Date}_{Time}_{Start}-{End}.wav
+
+    Sessions: 1=15 days, 2=1.5 months, 3=2.5 months, 4=3.5 months
+    """
+    # Path to the flat WAV directory (1A bouts or 1B cries/00_pooled_separate)
+    bouts_dir: str = "OSF Dataset/audio_EnesBabyCries1A_bouts"
+    cries_dir: str = "OSF Dataset/audio_EnesBabyCries1B_cries/00_pooled_separate"
+
+    # Which directory to use as primary data source.
+    # "bouts" has 24 infants (complete); "cries" has 5 infants (partial extraction).
+    primary: str = "bouts"
+
+    # Reproducible infant-level train / val / test split seed
+    split_seed: int = 42
+    train_frac: float = 0.70
+    val_frac: float = 0.15
+
+    # Audio parameters (match CryCeleb backbone)
+    sample_rate: int = 16_000
+    clip_duration_sec: float = 3.0
+    clip_samples: int = 48_000
+    rms_silent_threshold: float = 0.003
+
+    # Cry label filter for backbone training (None = use all)
+    # Options: "hunger", "discomfort", "cry", "unknown"
+    train_labels: Optional[str] = None
+
+    num_workers: int = 4
+
+    @property
+    def active_dir(self) -> str:
+        return self.bouts_dir if self.primary == "bouts" else self.cries_dir
 
 
 @dataclass
@@ -133,6 +174,7 @@ class EvalConfig:
 class Config:
     """Master configuration."""
     data: DataConfig = field(default_factory=DataConfig)
+    osf: OSFDataConfig = field(default_factory=OSFDataConfig)
     augment: AugmentConfig = field(default_factory=AugmentConfig)
     features: FeatureConfig = field(default_factory=FeatureConfig)
     model: ModelConfig = field(default_factory=ModelConfig)

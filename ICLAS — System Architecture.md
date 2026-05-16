@@ -31,145 +31,70 @@ ICLAS monitors how an **individual infant’s cry evolves over time** and flags 
 
 ## 2. Architecture Diagram — Full Pipeline
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                        RAW INPUT LAYER                                  │
-│                                                                         │
-│   Raw cry audio (.wav)  ──►  16kHz mono PCM waveform                    │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                    STAGE 0 — PREPROCESSING                              │
-│                                                                         │
-│  Resample → Mono → Amplitude normalize                                  │
-│  → STFT (25ms window, 10ms hop)                                         │
-│  → 80-dim log Mel filterbank features  [T × 80]                         │
-│  → Segment into 3-second windows (1-second stride)                      │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                                     │  [T × 80] Mel spectrogram windows
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│           STAGE 1 — FEATURE EXTRACTION  (ECAPA-TDNN)                    │
-│                                                                         │
-│   ┌─────────────────────────────────────────────────────────────┐       │
-│   │  INIT: speechbrain/spkrec-ecapa-voxceleb (VoxCeleb1+2)      │       │
-│   │  FINE-TUNED on: CryCeleb2023 (586 single-session infants)   │       │
-│   │                 + Baby Chillanto + Donate-a-Cry             │       │
-│   │  LOSS: Contrastive — NT-Xent (SimCLR) or GE2E               │       │
-│   │        same-infant recordings = positives                   │       │
-│   │  OPTIMIZER: AdamW  lr=1e-5,  weight_decay=1e-4              │       │
-│   │  LAYERS: Lower SE-Res2Blocks FROZEN; upper layers + pooling │       │
-│   │          + FC head fine-tuned (partial fine-tuning)         │       │
-│   │                                                             │       │
-│   │  Conv1D input layer          [FROZEN]                       │       │ 
-│   │       ↓                                                     │       │
-│   │  SE-Res2Block 1              [FROZEN]                       │       │
-│   │       ↓                                                     │       │
-│   │  SE-Res2Block 2              [FROZEN]                       │       │
-│   │       ↓                                                     │       │
-│   │  SE-Res2Block 3              [FINE-TUNED]                   │       │
-│   │       ↓                                                     │       │
-│   │  Multi-Scale Feature Aggregation  [FINE-TUNED]              │       │
-│   │       ↓                                                     │       │
-│   │  Attentive Statistics Pooling     [FINE-TUNED]              │       │
-│   │       ↓                                                     │       │
-│   │  FC + BatchNorm → 192-dimensional embedding  [FINE-TUNED]   │       │
-│   └─────────────────────────────────────────────────────────────┘       │
-│                                                                         │
-│   Output: e ∈ ℝ¹⁹²  per 3-second window                                 │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                                     │  192-dim embedding vectors
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│           SESSION AVERAGING (Independence preparation)                  │
-│                                                                         │
-│   e_ik = (1/N_ik) × Σⱼ e_ijk                                            │
-│   → One 192-dim mean embedding per infant per session                   │
-└──────────────┬──────────────────────────────────────┬───────────────────┘
-               │                                      │
-        FIRST N sessions                        Subsequent sessions
-        (Baseline building)                     (Inference mode)
-               │                                      │
-               ▼                                      ▼
-┌──────────────────────────┐              ┌───────────────────────────────┐
-│  STAGE 2 — PERSONALIZED  │              │  STAGE 2 — INFERENCE          │
-│  ANOMALY MODEL TRAINING  │              │                               │
-│                          │              │  New embedding e_new          │
-│  Per-infant, trained on  │              │  passed into infant's trained │
-│  infant's OWN baseline   │              │  anomaly model                │
-│  embeddings only         │              │       ↓                       │
-│                          │              │  Reconstruction error (AE) OR │
-│  Option A: Autoencoder   │              │  Reconstruction error (AE) OR │
-│    Encoder: 192→64→32    │              │  Distance to boundary (OC-SVM)│
-│    Decoder: 32→64→192    │              │  Neg. log-likelihood (GMM)    │
-│    Loss: MSE             │              │       ↓                       │
-│    Optim: AdamW          │              │  Anomaly Score s ∈ [0, ∞)     │
-│    lr=1e-3, wd=1e-3      │              └───────────────┬───────────────┘
-│                          │                              │
-│  Option B: One-Class SVM │                              │
-│    Kernel: RBF           │                              │
-│    ν: soft boundary      │                              │
-│    Input: 192-dim embed  │                              │
-│    (convex QP, no optim) │                              │
-│                          │                              │
-│  Option C: GMM           │                              │
-│    K mixture components  │                              │
-│    Score: -log p(e|GMM)  │                              │
-│    Fit: EM algorithm     │                              │
-└──────────────────────────┘                              │
-               │                                          │
-               │ Trained model                            │
-               └──────────────────────────────────────────┘
-                                     │
-                              Anomaly score s
-                                     │
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│              STAGE 3 — GATED CONTINUAL UPDATING                         │
-│                                                                         │
-│   Gate condition: backbone distress confidence check (not anomaly score)│
-│                                                                         │
-│   IF backbone confidence(low-distress) > θ_gate:                        │
-│      → Embedding is developmentally normal — ACCEPT                     │
-│      → Add e_new into infant's profile                                  │
-│      → Retrain / fine-tune anomaly model (online update)                │
-│      → Recalibrate θ_alert from updated distribution                    │
-│                                                                         │
-│   IF backbone confidence(low-distress) ≤ θ_gate:                        │
-│      → High-distress or high-uncertainty cry — REJECT from update       │
-│      → Do NOT contaminate baseline with illness-related embeddings      │
-│      → Log (timestamp, score) to deviation timeline                     │
-│      → Model remains unchanged                                          │
-│                                                                         │
-│   θ_gate: hyperparameter — tuned via grid search on simulated           │
-│   longitudinal streams with known illness injection points              │
-│                                                                         │
-│   Purpose: Baseline absorbs only genuine developmental maturation.      │
-│   Illness-related cries are structurally excluded — not just by         │
-│   anomaly score, but by a distress confidence check on the backbone.    │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                              (s, timestamp)
-                                     │
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│              STAGE 4 — LONGITUDINAL DEVIATION TRACKING                  │
-│                                                                         │
-│   Time-series record: {(t₁, s₁), (t₂, s₂), ..., (tₙ, sₙ)}                │
-│                                                                         │
-│   Level 1 — Per-clip score:  s_t  > θ_clip  →  soft flag                │
-│   Level 2 — Rolling mean:    mean(s over N=24–48h window)               │
-│   Level 3 — Persistence:     M=3 consecutive windows above θ_alert      │
-│                               → CAREGIVER ALERT TRIGGERED               │
-│                                                                         │
-│   Design intent: single noisy cries do NOT trigger alerts.              │
-│   Only sustained multi-day elevation across all three levels fires.     │
-│                                                                         │
-│   Output: Per-infant deviation timeline + caregiver alert signal        │
-└─────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    RAW(["Raw cry audio .wav"])
+
+    subgraph S0["Stage 0 — Preprocessing"]
+        direction TB
+        P1["Resample to 16 kHz · Mono · Normalize"]
+        P2["STFT — 25 ms window, 10 ms hop"]
+        P3["80-dim log Mel filterbank  T × 80"]
+        P4["Segment — 3-sec windows, 1-sec stride"]
+        P1 --> P2 --> P3 --> P4
+    end
+
+    subgraph S1["Stage 1 — ECAPA-TDNN Feature Extractor"]
+        direction TB
+        S1A["Conv1D + SE-Res2Block 1 + SE-Res2Block 2   FROZEN"]
+        S1B["SE-Res2Block 3 + Multi-Scale Aggregation + Attentive Pooling   FINE-TUNED"]
+        S1C["FC + BatchNorm → 192-dim L2-normalised embedding   FINE-TUNED"]
+        S1A --> S1B --> S1C
+    end
+
+    AVG["Session Averaging<br/>e_ik = 1/N × Σ e_ijk<br/>One 192-dim vector per infant per session"]
+
+    subgraph S2T["Stage 2 — Anomaly Model Training  baseline sessions"]
+        direction LR
+        T1["Autoencoder<br/>192→64→32→64→192<br/>Loss: MSE · AdamW"]
+        T2["One-Class SVM<br/>RBF kernel<br/>ν boundary"]
+        T3["GMM<br/>K components<br/>EM fit"]
+    end
+
+    subgraph S2I["Stage 2 — Inference  new sessions"]
+        direction TB
+        I1["e_new → trained anomaly model"]
+        I2["Anomaly score  s"]
+        I1 --> I2
+    end
+
+    subgraph S3["Stage 3 — Gated Continual Updating"]
+        direction TB
+        G1{"backbone confidence<br/>low-distress > θ_gate?"}
+        G2["ACCEPT<br/>Add to baseline · retrain model<br/>Recalibrate θ_alert"]
+        G3["REJECT<br/>Log score + timestamp<br/>Model unchanged"]
+        G1 -->|"Yes — developmental drift"| G2
+        G1 -->|"No — illness / distress"| G3
+    end
+
+    subgraph S4["Stage 4 — Longitudinal Deviation Tracking"]
+        direction TB
+        L1["Per-clip score  s_t > θ_clip → soft flag"]
+        L2["24–48 h rolling mean  μ_t"]
+        L3{"M = 3 consecutive windows<br/>μ_t > θ_alert?"}
+        L4["CAREGIVER ALERT"]
+        L5["Continue monitoring"]
+        L1 --> L2 --> L3
+        L3 -->|"Yes"| L4
+        L3 -->|"No"| L5
+    end
+
+    RAW --> S0 --> S1 --> AVG
+    AVG -->|"First N sessions — baseline building"| S2T
+    AVG -->|"Subsequent sessions — inference"| S2I
+    S2T --> S3
+    S2I --> S3
+    S3 --> S4
 ```
 
 ---
@@ -189,6 +114,21 @@ ICLAS monitors how an **individual infant’s cry evolves over time** and flags 
 | 7 | Segment into 3-second windows (1-sec stride) | Multiple [300 × 80] windows |
 
 **Tools:** `torchaudio`, `librosa`
+
+```mermaid
+flowchart LR
+    IN(["Raw .wav"])
+    R["Resample\n16,000 Hz"]
+    M["Mono\naverage channels"]
+    N["Amplitude\nnormalize"]
+    ST["STFT\n25 ms window\n10 ms hop"]
+    MEL["80 Mel\nfilterbanks\n20 Hz–8 kHz"]
+    LOG["Log\ncompression"]
+    SEG["Segment\n3-sec windows\n1-sec stride"]
+    OUT(["Multiple\n300 × 80\nwindows"])
+
+    IN --> R --> M --> N --> ST --> MEL --> LOG --> SEG --> OUT
+```
 
 ---
 
@@ -258,32 +198,30 @@ The structural convenience here: the 586 single-session infants can’t be used 
 
 ### 4.4 ECAPA-TDNN Internal Architecture
 
-```
-Input:  [T × 80]  Log Mel spectrogram (T ≈ 300 frames for 3-second window)
-         │
-         ▼
-   Conv1D  (512 channels)              [FROZEN]
-         │
-         ├──► SE-Res2Block 1           [FROZEN]
-         │    [Res2Net branches + Squeeze-Excitation]
-         │
-         ├──► SE-Res2Block 2           [FROZEN]
-         │    [Res2Net branches + Squeeze-Excitation]
-         │
-         └──► SE-Res2Block 3           [FINE-TUNED]
-              [Res2Net branches + Squeeze-Excitation]
-                         │
-         Multi-Scale Feature Aggregation   [FINE-TUNED]
-         [Concatenate all block outputs → 1536-dim]
-                         │
-            Attentive Statistics Pooling   [FINE-TUNED]
-            [Learns attention weights per frame]
-            [Produces: weighted mean + weighted std]
-            [Output: 2 × 1536 = 3072-dim vector]
-                         │
-              FC + BatchNorm → 192-dim embedding  [FINE-TUNED]
-                         │
-Output: e ∈ ℝ¹⁹²  (one vector per audio window)
+```mermaid
+flowchart TD
+    IN(["T × 80  Log Mel spectrogram\nT ≈ 300 frames per 3-sec window"])
+
+    subgraph FROZEN["FROZEN — preserved VoxCeleb pretraining"]
+        direction TB
+        C1["Conv1D\n512 channels"]
+        B1["SE-Res2Block 1\nRes2Net branches + Squeeze-Excitation"]
+        B2["SE-Res2Block 2\nRes2Net branches + Squeeze-Excitation"]
+        C1 --> B1 --> B2
+    end
+
+    subgraph TUNED["FINE-TUNED — adapted to infant cry domain"]
+        direction TB
+        B3["SE-Res2Block 3\nRes2Net branches + Squeeze-Excitation"]
+        AGG["Multi-Scale Feature Aggregation\nconcatenate all block outputs → 1536-dim"]
+        POOL["Attentive Statistics Pooling\nlearned per-frame attention weights\nweighted mean + weighted std → 3072-dim"]
+        FC["FC + BatchNorm → 192-dim embedding"]
+        B3 --> AGG --> POOL --> FC
+    end
+
+    OUT(["e ∈ ℝ¹⁹²\none L2-normalised vector per audio window"])
+
+    IN --> FROZEN --> TUNED --> OUT
 ```
 
 ### 4.5 Why ECAPA-TDNN for ICLAS
@@ -312,24 +250,66 @@ Output: e ∈ ℝ¹⁹²  (one vector per audio window)
 
 This stage is the core of ICLAS’s personalization. Three architecturally distinct options are evaluated and compared:
 
+```mermaid
+flowchart TD
+    EMB(["192-dim ECAPA embedding  e\ntrained on infant’s own baseline sessions only"])
+
+    subgraph AE_BOX["Option A — Autoencoder  Primary"]
+        direction TB
+        AE_E["Encoder\n192 → 128 → 64 → 32  ReLU"]
+        AE_B["Bottleneck\n32-dim latent"]
+        AE_D["Decoder\n32 → 64 → 128 → 192"]
+        AE_S["Anomaly Score = MSE e, ê"]
+        AE_E --> AE_B --> AE_D --> AE_S
+    end
+
+    subgraph SVM_BOX["Option B — One-Class SVM"]
+        direction TB
+        SVM_T["RBF hypersphere boundary\nν = 0.05–0.1  γ = scale"]
+        SVM_S["Anomaly Score = signed distance from boundary\nnegative = outside boundary = anomalous"]
+        SVM_T --> SVM_S
+    end
+
+    subgraph GMM_BOX["Option C — Gaussian Mixture Model"]
+        direction TB
+        GMM_F["K = 2–5 components\nfitted by EM  K chosen by BIC"]
+        GMM_S["Anomaly Score = −log p e given GMM"]
+        GMM_F --> GMM_S
+    end
+
+    THR["Threshold θ\n95th–99th percentile of training errors"]
+
+    EMB --> AE_BOX & SVM_BOX & GMM_BOX
+    AE_BOX & SVM_BOX & GMM_BOX --> THR
+```
+
 ### 5.1 Option A — Autoencoder (AE)
 
 **Architecture:**
 
-```
-Input: e ∈ ℝ¹⁹²  (ECAPA embedding)
-         │
-    [ ENCODER ]
-    FC: 192 → 128  + ReLU
-    FC: 128 →  64  + ReLU
-    FC:  64 →  32  (bottleneck latent representation)
-         │
-    [ DECODER ]
-    FC:  32 →  64  + ReLU
-    FC:  64 → 128  + ReLU
-    FC: 128 → 192  (reconstructed embedding)
-         │
-Anomaly Score = MSE(e, ê)  ← reconstruction error
+```mermaid
+flowchart LR
+    IN(["e ∈ ℝ¹⁹²\nECAPA embedding"])
+
+    subgraph ENC["Encoder"]
+        direction TB
+        E1["FC 192 → 128 + ReLU"]
+        E2["FC 128 → 64 + ReLU"]
+        E3["FC 64 → 32  bottleneck"]
+        E1 --> E2 --> E3
+    end
+
+    subgraph DEC["Decoder"]
+        direction TB
+        D1["FC 32 → 64 + ReLU"]
+        D2["FC 64 → 128 + ReLU"]
+        D3["FC 128 → 192  reconstruction ê"]
+        D1 --> D2 --> D3
+    end
+
+    SCORE(["Anomaly Score\nMSE e, ê"])
+
+    IN --> ENC --> DEC --> SCORE
 ```
 
 **Training protocol (per infant):**
@@ -430,26 +410,35 @@ optimizer = torch.optim.AdamW(
 
 **Gating mechanism:**
 
-```
-New cry embedding e_new
-          │
-          ▼
-    Query backbone: confidence(e_new is low-distress)
-          │
-          ├──► confidence > θ_gate  (low-distress, developmentally normal)
-          │         │
-          │         ▼
-          │    ACCEPT: Add e_new to infant's profile
-          │    Update anomaly model (incremental retrain or replay buffer)
-          │    Recalibrate θ_alert from updated distribution
-          │
-          └──► confidence ≤ θ_gate  (high-distress or high-uncertainty)
-                    │
-                    ▼
-               REJECT from baseline update
-               Do NOT contaminate baseline with illness-related embeddings
-               Log (timestamp, anomaly score) to deviation timeline
-               Anomaly model remains unchanged
+```mermaid
+flowchart TD
+    NEW(["New cry embedding  $$\text{ }e_{new}\text{ }$$"])
+    QUERY["Query backbone
+    confidence that$$\text{ }e_{new}\text{ }$$ is low-distress
+    not the anomaly score"]
+    GATE{"$$\text{confidence} > θ_{gate}$$?"}
+
+    subgraph ACC["Accept Path — developmental maturation"]
+        direction TB
+        A1["Add $$\text{ }e_{new}\text{ }$$ to infant profile"]
+        A2["Incremental retrain or replay-buffer update
+        of anomaly model"]
+        A3["Recalibrate $$\text{ }θ_{alert}\text{ }$$ from updated distribution"]
+        A1 --> A2 --> A3
+    end
+
+    subgraph REJ["Reject Path — illness or high distress"]
+        direction TB
+        R1["Do NOT update baseline
+        illness-related embeddings structurally excluded"]
+        R2["Log  timestamp + anomaly score
+        to deviation timeline"]
+        R1 --> R2
+    end
+
+    NEW --> QUERY --> GATE
+    GATE -->|"Yes — low-distress"| ACC
+    GATE -->|"No — high-distress or uncertain"| REJ
 ```
 
 **Why distress confidence, not anomaly score:**
@@ -463,11 +452,26 @@ Using only the anomaly score would let gradual illness (rising but below θ_upda
 
 **Threshold hierarchy:**
 
-```
-θ_gate (distress confidence threshold)   →  Controls what enters the baseline
-θ_alert (anomaly score threshold)        →  Controls what triggers caregiver alert
+```mermaid
+flowchart LR
+    GATE_SIG["Backbone distress confidence
+    signal from Stage 1"]
+    ANOM_SIG["Anomaly reconstruction error
+    signal from Stage 2"]
 
-These are independent thresholds on different signals.
+    subgraph T1["$$θ_{gate}$$"]
+        G["Controls what enters the baseline
+        tuned by grid search on simulated streams"]
+    end
+
+    subgraph T2["$$θ_{alert}$$"]
+        A["Controls what triggers caregiver alert
+        set at 95th–99th percentile of baseline errors"]
+    end
+
+    GATE_SIG --> T1
+    ANOM_SIG --> T2
+    T1 -. "independent signals" .- T2
 ```
 
 **Calibration:** θ_gate is tuned via grid search on simulated longitudinal streams with known illness injection points, selecting the value that maximizes F1 of correct update exclusion — i.e., correctly rejecting illness-related cries while accepting genuine developmental drift.
@@ -498,6 +502,34 @@ Alert fires after M=3 consecutive windows above θ_alert
 **Two-level alert logic:**
 
 The system deliberately requires both temporal persistence and rolling aggregation before firing an alert. A single high-deviation score — from a noisy recording, an unusually intense tantrum, or a one-off environmental artifact — does not trigger an alert.
+
+```mermaid
+flowchart TD
+    SCORE(["Anomaly score $$\text{ }s_t\text{ }$$
+    from Stage 2 per recording"])
+
+    L1{"$$s_t > θ_{clip}$$?"}
+    L1Y["Soft flag — elevated clip"]
+    L1N["Normal clip"]
+
+    ROLL["24–48 h rolling mean
+    $$\text{ }\mu_t\text{ }$$ = mean of recent scores"]
+
+    L3{"$$\mu_t > θ_{alert}$$ for M = 3 consecutive rolling windows?"}
+
+    ALERT(["CAREGIVER ALERT
+    Sustained deviation from personal baseline"])
+    CONT["Continue monitoring
+    Update deviation timeline"]
+
+    SCORE --> L1
+    L1 -->|"Yes"| L1Y --> ROLL
+    L1 -->|"No"| L1N --> ROLL
+    ROLL --> L3
+    L3 -->|"Yes"| ALERT
+    L3 -->|"No"| CONT
+    CONT -->|"Next recording"| SCORE
+```
 
 1. **Per-clip scoring:** Each new embedding scored by the anomaly model → scalar s_t
 2. **Rolling window aggregation:** Mean of s_t over N = 24–48 hours → rolling mean μ_t
@@ -540,51 +572,62 @@ These properties are required for both building per-infant anomaly models and fo
 
 ### 8.3 Dataset × Stage Mapping
 
-```
-ECAPA Fine-Tuning Corpus (no overlap with evaluation set)
-  ├── CryCeleb2023 — 586 single-session infants  →  contrastive fine-tuning
-  ├── Baby Chillanto — ~370 recordings           →  contrastive fine-tuning (cry diversity)
-  └── Donate-a-Cry Corpus — ~500 recordings      →  contrastive fine-tuning (augmentation)
+```mermaid
+flowchart TD
+    subgraph FT["ECAPA Fine-Tuning Corpus — no overlap with evaluation set"]
+        direction TB
+        CC586["CryCeleb2023<br/>586 single-session infants"]
+        BC["Baby Chillanto<br/>~370 recordings"]
+        DC["Donate-a-Cry Corpus<br/>~500 recordings"]
+    end
 
-CryCeleb2023 — 200 paired infants (HELD OUT from all fine-tuning)
-  ├── Birth session embeddings   →  Stage 2: Build each infant's baseline anomaly model
-  ├── Discharge session embeds   →  Stage 4: First longitudinal data point after baseline
-  └── Both sessions              →  CADS: MANOVA validation of personalization assumption
+    ECAPA(["ECAPA-TDNN<br/>Stage 1 backbone<br/>contrastive fine-tuning"])
+
+    subgraph HELD["CryCeleb2023 — 200 paired infants — HELD OUT from all fine-tuning"]
+        direction TB
+        BIRTH["Birth session embeddings"]
+        DISC["Discharge session embeddings"]
+        BOTH["Both sessions"]
+    end
+
+    S2(["Stage 2<br/>Per-infant anomaly model<br/>trained on birth session"])
+    S4(["Stage 4<br/>Longitudinal tracking<br/>first post-baseline data point"])
+    CADS(["CADS<br/>MANOVA validation<br/>personalization assumption"])
+
+    CC586 & BC & DC --> ECAPA
+    BIRTH --> S2
+    DISC --> S4
+    BOTH --> CADS
 ```
 
 ---
 
 ## 9. What Is Trained vs. What Is Pretrained
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│  INITIALIZED FROM PRETRAINED — partially fine-tuned                  │
-│                                                                      │
-│  ECAPA-TDNN backbone                                                 │
-│  Init: speechbrain/spkrec-ecapa-voxceleb (VoxCeleb1+2)               │
-│  Fine-tuned on: CryCeleb2023 (586 single-session) +                  │
-│                 Baby Chillanto + Donate-a-Cry                        │
-│  Loss: Contrastive — NT-Xent (SimCLR) or GE2E                        │
-│        same-infant recordings = positives                            │
-│  Optimizer: AdamW  lr=1e-5,  weight_decay=1e-4                       │
-│  Lower blocks: FROZEN  |  Upper block + pooling + FC: UPDATED        │
-│  Role: Domain-adapted feature extractor — maps infant cries to ℝ¹⁹²  │
-└──────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    subgraph PRE["Initialized from Pretrained — Partially Fine-Tuned"]
+        direction TB
+        P1["ECAPA-TDNN backbone"]
+        P2["Init: speechbrain/spkrec-ecapa-voxceleb<br/>VoxCeleb1 + VoxCeleb2"]
+        P3["Fine-tuned on CryCeleb2023 (586 single-session)<br/>+ Baby Chillanto + Donate-a-Cry"]
+        P4["Loss: Contrastive — NT-Xent or GE2E<br/>same-infant recordings = positives"]
+        P5["Optimizer: AdamW  lr=1e-5  weight_decay=1e-4"]
+        P6["Lower blocks: FROZEN<br/>Upper block + pooling + FC: UPDATED"]
+        P7(["Role: Domain-adapted feature extractor<br/>maps infant cries to ℝ¹⁹²"])
+        P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7
+    end
 
-┌──────────────────────────────────────────────────────────────────────┐
-│  TRAINED PER INFANT (by ICLAS, at deployment time)                   │
-│                                                                      │
-│  Anomaly model: Autoencoder (primary) / OC-SVM / GMM                 │
-│  Trained on: That infant's own baseline ECAPA embeddings only        │
-│  Training data: CryCeleb2023 — 200 paired infants, birth session     │
-│                 HELD OUT from ECAPA fine-tuning                      │
-│  AE Optimizer: AdamW  lr=1e-3,  weight_decay=1e-3                    │
-│  OC-SVM: convex quadratic program — no gradient optimizer            │
-│  GMM: Expectation-Maximization (EM) — no gradient optimizer          │
-│  Weights: Updated via Stage 3 distress-confidence gating             │
-│  Role: Personalized normality model — defines "normal" for           │
-│         this specific infant                                         │
-└──────────────────────────────────────────────────────────────────────┘
+    subgraph PER["Trained Per Infant — by ICLAS at deployment time"]
+        direction TB
+        Q1["Anomaly model: Autoencoder (primary) / OC-SVM / GMM"]
+        Q2["Trained on: that infant's own baseline ECAPA embeddings only"]
+        Q3["Training data: CryCeleb2023 — 200 paired infants, birth session<br/>HELD OUT from ECAPA fine-tuning"]
+        Q4["AE: AdamW  lr=1e-3  weight_decay=1e-3<br/>OC-SVM: convex QP  ·  GMM: EM algorithm"]
+        Q5["Weights updated via Stage 3 distress-confidence gating"]
+        Q6(["Role: Personalized normality model<br/>defines 'normal' for this specific infant"])
+        Q1 --> Q2 --> Q3 --> Q4 --> Q5 --> Q6
+    end
 ```
 
 ### 9.1 Why Partial Fine-Tuning Rather Than Full Fine-Tuning or Freezing
@@ -618,12 +661,15 @@ CryCeleb2023 — 200 paired infants (HELD OUT from all fine-tuning)
 
 ## Architecture Summary — One-Line per Stage
 
-```
-Stage 0 (Preprocessing)  :  Raw .wav  →  [T × 80] log Mel windows
-Stage 1 (ECAPA-TDNN)     :  [T × 80]  →  192-dim embedding  [contrastive fine-tuned on infant cries]
-Stage 2 (Anomaly Model)  :  192-dim   →  anomaly score  [AE primary / OC-SVM / GMM, trained per infant]
-Stage 3 (Gated Update)   :  distress confidence check  →  accept (maturation) or reject (illness) from baseline
-Stage 4 (Tracking)       :  rolling 24–48h window, M=3 persistence  →  alert signal + longitudinal timeline
+```mermaid
+flowchart LR
+    S0["Stage 0\nPreprocessing\nRaw .wav\n→ T×80 log Mel"]
+    S1["Stage 1\nECAPA-TDNN\nT×80\n→ 192-dim embedding\ncontrastive fine-tuned"]
+    S2["Stage 2\nAnomaly Model\n192-dim → score\nAE / OC-SVM / GMM\nper infant"]
+    S3["Stage 3\nGated Update\ndistress confidence\naccept or reject\nbaseline update"]
+    S4["Stage 4\nLongitudinal Tracking\n24–48h rolling window\nM=3 persistence\n→ alert signal"]
+
+    S0 --> S1 --> S2 --> S3 --> S4
 ```
 
 ---
